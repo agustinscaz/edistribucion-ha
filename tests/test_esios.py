@@ -6,6 +6,8 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 
+import importlib.util
+
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -23,7 +25,8 @@ from custom_components.edistribucion.esios import (
 # Servidor aiohttp real de pruebas (socket local) — pytest-socket (traído por
 # pytest-homeassistant-custom-component en CI) bloquea sockets por defecto; se permite para todo
 # el módulo, igual que en test_api.py.
-pytestmark = pytest.mark.enable_socket
+_HAS_HA_PLUGIN = importlib.util.find_spec("pytest_homeassistant_custom_component") is not None
+pytestmark = pytest.mark.usefixtures("socket_enabled") if _HAS_HA_PLUGIN else pytest.mark.enable_socket
 
 
 @asynccontextmanager
