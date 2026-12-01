@@ -23,6 +23,18 @@ const KEEPALIVE_CHECK_MS = 60_000;
 // "No tiene acceso a la clase de Apex" es también lo que contesta Salesforce cuando la sesión ha caído a
 // usuario invitado: se prueba UN login fresco, como mucho uno por este intervalo.
 const APEX_RELOGIN_MIN_INTERVAL_MS = 60 * 60_000;
+// Un login normal tarda ~15 s. Sin tope, uno colgado deja _loginPromise pendiente para siempre y
+// bloquea todas las peticiones (el watchdog mata Chromium a los 3 min, pero no resuelve la promesa).
+const LOGIN_TIMEOUT_MS = 150_000;
+
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Login sin respuesta tras ${ms / 1000} s`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 const APEX_BACKOFF_MIN_MS = 15 * 60_000;
 const APEX_BACKOFF_MAX_MS = 6 * 60 * 60_000;
 
@@ -89,7 +101,7 @@ class EdistribucionSession {
   async _login(reason) {
     if (!this._loginPromise) {
       console.log(`Login con Chromium (motivo: ${reason}).`);
-      this._loginPromise = loginAndCaptureSession({ dni: this.dni, password: this.password, baseUrl: this.baseUrl })
+      this._loginPromise = withTimeout(loginAndCaptureSession({ dni: this.dni, password: this.password, baseUrl: this.baseUrl }), LOGIN_TIMEOUT_MS)
         .then((captured) => {
           this.state = { ...captured, baseUrl: this.baseUrl };
           this._persist(this.state);
@@ -102,6 +114,7 @@ class EdistribucionSession {
         })
         .catch((err) => {
           this.lastLoginError = { message: err.message, invalidCredentials: err instanceof InvalidCredentialsError };
+          console.warn(`Login fallido: ${String(err.message).slice(0, 300)}`);
           throw err;
         })
         .finally(() => {
