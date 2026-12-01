@@ -20,6 +20,9 @@ const KEEPALIVE_CHECK_MS = 60_000;
 // Backoff cuando e-distribución niega el acceso a una clase Apex (ApexAccessError): sin login, sin
 // Chromium. Pausa el keepalive 15 min, luego 30, 60... hasta 6 h; las peticiones reales de HA no se
 // bloquean (son un POST HTTP barato y así se recupera el servicio en cuanto vuelva a funcionar).
+// "No tiene acceso a la clase de Apex" es también lo que contesta Salesforce cuando la sesión ha caído a
+// usuario invitado: se prueba UN login fresco, como mucho uno por este intervalo.
+const APEX_RELOGIN_MIN_INTERVAL_MS = 60 * 60_000;
 const APEX_BACKOFF_MIN_MS = 15 * 60_000;
 const APEX_BACKOFF_MAX_MS = 6 * 60 * 60_000;
 
@@ -48,6 +51,7 @@ class EdistribucionSession {
     this.lastLoginError = null; // { message, invalidCredentials } — para el panel de estado
     this.lastSuccessAt = null; // última llamada de datos correcta con la sesión actual
     this.lastAmbiguousReloginAt = 0;
+    this.lastApexReloginAt = 0;
     this.keepaliveMs = Math.max(0, Number(keepaliveMinutes) || 0) * 60_000;
     this.keepaliveCount = 0;
     this.lastKeepaliveError = null;
@@ -125,7 +129,7 @@ class EdistribucionSession {
     const failures = (prev?.failures ?? 0) + 1;
     const delay = Math.min(APEX_BACKOFF_MAX_MS, APEX_BACKOFF_MIN_MS * 2 ** (failures - 1));
     this.apexDenied.set(e.descriptor, { until: Date.now() + delay, failures, since: prev?.since ?? new Date(), message: e.message.slice(0, 200) });
-    console.warn(`Acceso a Apex denegado (${e.descriptor}), intento ${failures}; SIN relogin (sesión válida); keepalive en pausa ${Math.round(delay / 60_000)} min; las peticiones de HA siguen intentándolo (HTTP barato). ${e.message.slice(0, 200)}`);
+    console.warn(`Acceso a Apex denegado (${e.descriptor}), intento ${failures}; keepalive en pausa ${Math.round(delay / 60_000)} min; las peticiones de HA siguen intentándolo (HTTP barato). ${e.message.slice(0, 200)}`);
   }
 
   /** Durante el backoff se responde el mismo error sin llamar a e-distribución. */
@@ -144,10 +148,7 @@ class EdistribucionSession {
       this.apexDenied.clear();
       return result;
     } catch (e) {
-      if (e instanceof ApexAccessError) {
-        this._noteApexDenied(e);
-        throw e; // nunca relogin por esto
-      }
+      if (e instanceof ApexAccessError) return this._retryAfterApexDenied(fn, state, e);
       let reason;
       if (e instanceof AuthError) {
         reason = `sesión caducada: ${e.message.slice(0, 160)}`;
@@ -164,6 +165,29 @@ class EdistribucionSession {
       const result = await fn(fresh);
       if (fresh === this.state) this.lastSuccessAt = new Date();
       return result;
+    }
+  }
+
+  /** Acceso a Apex denegado: puede ser una sesión degradada a invitado. Un login fresco y un reintento
+   * (limitado en frecuencia); si sigue denegado, es de verdad un problema de permisos: backoff. */
+  async _retryAfterApexDenied(fn, staleState, error) {
+    const alreadyRenewing = this._loginPromise || (this.state && this.state !== staleState);
+    if (!alreadyRenewing) {
+      if (Date.now() - this.lastApexReloginAt < APEX_RELOGIN_MIN_INTERVAL_MS) {
+        this._noteApexDenied(error);
+        throw error;
+      }
+      this.lastApexReloginAt = Date.now();
+    }
+    const fresh = await this._relogin(staleState, `acceso a Apex denegado: ${error.descriptor}`);
+    try {
+      const result = await fn(fresh);
+      if (fresh === this.state) this.lastSuccessAt = new Date();
+      this.apexDenied.clear();
+      return result;
+    } catch (e) {
+      if (e instanceof ApexAccessError) this._noteApexDenied(e);
+      throw e;
     }
   }
 
