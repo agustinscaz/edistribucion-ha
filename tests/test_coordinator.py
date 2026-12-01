@@ -469,6 +469,19 @@ async def test_pvpc_cache_survives_simulated_restart(hass, monkeypatch):
     assert call_count["n"] == 0  # ya estaba todo cacheado — no hizo falta volver a pedirle nada a ESIOS
 
 
+async def test_pvpc_cache_keeps_tomorrow_across_month_boundary(hass, freezer):
+    """El último día del mes, los precios de mañana (mes siguiente) sobreviven a guardar y cargar."""
+    freezer.move_to("2026-11-30 20:00:00+00:00")
+    entry = _make_entry(hass, options={CONF_SUPPLY_POINTS: {"c1": {"track": True, "pvpc_zone": "PCB"}}})
+    coordinator = EdistribucionCoordinator(hass, _make_client(), entry)
+    coordinator.pvpc_prices = {"PCB": {"30/11/2026 0": 0.1, "01/12/2026 0": 0.2, "02/12/2026 0": 0.3}}
+    await coordinator._async_save_pvpc_prices_cache()
+
+    restarted = EdistribucionCoordinator(hass, _make_client(), entry)
+    await restarted.async_load_pvpc_prices_cache()
+    assert restarted.pvpc_prices["PCB"] == {"30/11/2026 0": 0.1, "01/12/2026 0": 0.2}
+
+
 async def test_pvpc_cache_load_discards_stale_month_entries(hass):
     """Precios de un mes YA PASADO en el archivo (p.ej. quedaron de antes de este cambio, o el
     reinicio ocurrió cruzando un mes) no sirven para nada — no deberían colarse en memoria."""

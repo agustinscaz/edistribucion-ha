@@ -42,9 +42,12 @@ _PVPC_STORAGE_VERSION = 1
 
 
 def _is_current_month_price_key(key: str, now: datetime) -> bool:
-    """¿La clave "DD/MM/YYYY H" de un precio PVPC cacheado pertenece al mes/año de `now`?"""
+    """¿Hay que conservar el precio PVPC cacheado "DD/MM/YYYY H"? Sí si es del mes/año de `now`, o de
+    MAÑANA: el último día del mes, mañana ya es del mes siguiente y `_async_update_pvpc_prices` lo pide."""
     date_part = key.split(" ", 1)[0]
-    return len(date_part) == 10 and date_part[3:10] == now.strftime("%m/%Y")
+    if len(date_part) != 10:
+        return False
+    return date_part[3:10] == now.strftime("%m/%Y") or date_part == (now + timedelta(days=1)).strftime("%d/%m/%Y")
 
 
 def _latest_daily_values(consumption: dict | None) -> dict[str, float] | None:
