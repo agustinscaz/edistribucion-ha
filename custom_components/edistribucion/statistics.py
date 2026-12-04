@@ -362,6 +362,8 @@ async def async_backfill_energy_statistics(
                 name=f"e-distribución {cups} — energía {label}",
                 source=DOMAIN,
                 statistic_id=statistic_id,
+                # HA 2026.12 exige unit_class en las estadísticas (antes se deducía): "energy" para kWh.
+                unit_class="energy",
                 unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
             )
             async_add_external_statistics(hass, metadata, stats)
@@ -429,6 +431,7 @@ async def _async_write_cost_statistic(
         name=f"e-distribución {cups} — {label}",
         source=DOMAIN,
         statistic_id=statistic_id,
+        unit_class=None,  # moneda: sin conversor de unidades
         unit_of_measurement="EUR",
     )
     async_add_external_statistics(hass, metadata, stats)
