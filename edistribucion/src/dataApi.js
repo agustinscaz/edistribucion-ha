@@ -110,69 +110,153 @@ function parseHourlyResponse(data) {
   return out;
 }
 
-/** Ruta v3 (WP_Measure_v3_CTRL): las horas aún sin dato válido vienen con valid:false (y 0 / "E")
- * en `mapHourlyPoints`/`mapHourlyPointsA2` {"dd-MM-yyyy": [{hour, valid, ...}]}. Devuelve el Set de
- * claves "dd/MM/yyyy HH" a descartar (no se inventan ceros para horas que aún no han llegado). */
-function invalidHourKeys(data) {
-  const out = new Set();
-  for (const map of [data.mapHourlyPoints, data.mapHourlyPointsA2]) {
-    if (!map || typeof map !== "object") continue;
-    for (const [day, points] of Object.entries(map)) {
-      const date = String(day).replace(/-/g, "/");
-      for (const pt of Array.isArray(points) ? points : []) {
-        if (pt?.valid === false) out.add(`${date} ${String(pt.hour).trim().slice(0, 2)}`);
-      }
+/** "dd-MM-yyyy" | "yyyy-MM-dd" | "dd/MM/yyyy" -> "dd/MM/yyyy" (el formato de `lstData[].date`). */
+function toDmy(day) {
+  const t = String(day).trim().slice(0, 10);
+  let m = /^(\d{2})[-/](\d{2})[-/](\d{4})$/.exec(t);
+  if (m) return `${m[1]}/${m[2]}/${m[3]}`;
+  m = /^(\d{4})[-/](\d{2})[-/](\d{2})$/.exec(t);
+  if (m) return `${m[3]}/${m[2]}/${m[1]}`;
+  return t;
+}
+
+/** Número de un campo del portal: número tal cual, o string con coma decimal ("0,214"). */
+function num(...candidates) {
+  for (const v of candidates) {
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    if (typeof v === "string" && v.trim() !== "") {
+      const t = v.trim();
+      const n = Number(t.includes(",") ? t.replace(/\./g, "").replace(",", ".") : t); // "1.234,5" o "0.214"
+      if (Number.isFinite(n)) return n;
     }
+  }
+  return null;
+}
+
+/** Validez por día de la ruta v3 a partir de `mapHourlyPoints` (A1, importada):
+ * Map "dd/MM/yyyy" -> { total, valid }. Las horas que aún no han llegado vienen con valid:false
+ * (y 0 / "E"). `mapHourlyPointsA2` (exportada) solo se cuenta para el diagnóstico. */
+function validityByDay(map) {
+  const out = new Map();
+  if (!map || typeof map !== "object") return out;
+  for (const [day, points] of Object.entries(map)) {
+    const arr = Array.isArray(points) ? points : [];
+    out.set(toDmy(day), { total: arr.length, valid: arr.filter((pt) => pt?.valid === true).length });
   }
   return out;
 }
 
+// Un día con menos horas que esto (con dato válido) no está completo. 23 = día del cambio a horario de verano.
+const MIN_HOURS_FULL_DAY = 23;
+
+/**
+ * Normaliza la respuesta de getInfo/getChartPointsByRange (v3 o WP_Measure_CTRL) a
+ * { dailyTotals, hourlyByDate, partialDays, ... }.
+ *
+ * Regla: un día con ALGUNA hora sin dato válido (valid:false en `mapHourlyPoints` o en el propio
+ * punto, o sin muestra en la ruta antigua) NO se publica: no entra ni en `dailyTotals` ni en
+ * `hourlyByDate` (de ahí salen los sensores y las estadísticas de HA) y se lista en `partialDays`
+ * con cuántas horas son válidas. Así nunca se publica un día parcial como si fuera real.
+ */
 function normalizeConsumption(data) {
   const hourlyByDate = {};
   const dailyTotalsMap = new Map();
+  const partialDays = [];
   const resp = parseHourlyResponse(data);
-  const invalid = invalidHourKeys(data);
+  const validA1 = validityByDay(data.mapHourlyPoints);
   let params = {};
   try { params = typeof data.mapParamsWS === "string" ? JSON.parse(data.mapParamsWS) : (data.mapParamsWS ?? {}); } catch {}
+  const round = (n) => Math.round(n * 1000) / 1000;
+
   for (const day of data.lstData ?? []) {
-    for (const p of day) {
-      const date = p.date;
-      if (p.valid === false || invalid.has(`${date} ${String(p.hour).trim().slice(0, 2)}`)) continue; // hora aún sin dato válido
-      let imported = p.valueDouble ?? null; // ruta antigua (WP_Measure_v3_CTRL)
-      let exported = p.a2Double ?? null;
+    const points = Array.isArray(day) ? day : [];
+    if (!points.length) continue;
+    const date = toDmy(points[0].date);
+    const hours = [];
+    let invalidHours = 0;
+    for (const p of points) {
+      let imported = num(p.valueDouble, p.valueStr, p.value);
+      let exported = num(p.a2Double, p.a2Str, p.a2Value) ?? 0;
       let real = p.real;
       if (resp.size) {
-        const r = resp.get(`${date} ${String(p.hour).slice(0, 2)}`); // "24 - 25 h" (25.ª hora del cambio de hora) no tiene muestra
-        if (!r || r.imported === null) continue; // hora sin dato todavía: no se inventa un 0
+        // Ruta WP_Measure_CTRL: valores por hora en data.response. "24 - 25 h" (25.ª hora del
+        // cambio de hora) no tiene muestra y no cuenta como hora que falta.
+        if (/^24/.test(String(p.hour).trim())) continue;
+        const r = resp.get(`${date} ${String(p.hour).trim().slice(0, 2)}`);
+        if (!r || r.imported === null) { invalidHours++; continue; }
         imported = r.imported;
         exported = r.exported ?? 0;
         real = r.real;
+      } else if (p.valid === false || imported === null) {
+        invalidHours++;
+        continue;
       }
-      if (!hourlyByDate[date]) hourlyByDate[date] = [];
-      hourlyByDate[date].push({ hour: p.hour, importedKwh: imported, exportedKwh: exported, real, invoiced: p.invoiced });
-      const acc = dailyTotalsMap.get(date) ?? { importedKwh: 0, exportedKwh: 0 };
-      acc.importedKwh += imported ?? 0;
-      acc.exportedKwh += exported ?? 0;
-      dailyTotalsMap.set(date, acc);
+      hours.push({ hour: p.hour, importedKwh: imported, exportedKwh: exported, real, invoiced: p.invoiced });
     }
+    const v = validA1.get(date);
+    const a1Incomplete = v ? v.valid < v.total : false;
+    const complete = invalidHours === 0 && !a1Incomplete && hours.length >= MIN_HOURS_FULL_DAY;
+    const imp = hours.reduce((s, h) => s + (h.importedKwh ?? 0), 0);
+    const exp = hours.reduce((s, h) => s + (h.exportedKwh ?? 0), 0);
+    if (!complete) {
+      partialDays.push({
+        date,
+        validHours: v ? v.valid : hours.length,
+        totalHours: v ? v.total : points.length,
+        importedKwhValidHours: round(imp),
+        exportedKwhValidHours: round(exp),
+      });
+      continue;
+    }
+    hourlyByDate[date] = hours;
+    dailyTotalsMap.set(date, { importedKwh: imp, exportedKwh: exp });
   }
-  const round = (n) => Math.round(n * 1000) / 1000;
-  const totalFromPortal = Number(String(data.totalValue).replace(",", "."));
+
+  measureRouteState.lastShape = describeMeasureData(data, validA1);
+  const totalFromPortal = num(data.totalValue);
   return {
     cups: data.cupsName,
     startDate: data.mapParamsWS_v2?.startDate ?? params.startDate,
     endDate: data.mapParamsWS_v2?.endDate ?? params.endDate,
-    totalImportedKwh: Number.isFinite(totalFromPortal)
-      ? totalFromPortal
-      : round([...dailyTotalsMap.values()].reduce((s, d) => s + d.importedKwh, 0)),
+    totalImportedKwh: totalFromPortal ?? round([...dailyTotalsMap.values()].reduce((s, d) => s + d.importedKwh, 0)),
     totalExportedKwh: round([...dailyTotalsMap.values()].reduce((s, d) => s + d.exportedKwh, 0)),
     dailyTotals: [...dailyTotalsMap.entries()].map(([date, d]) => ({ date, importedKwh: round(d.importedKwh), exportedKwh: round(d.exportedKwh) })),
     hourlyByDate,
+    partialDays,
+  };
+}
+
+/** Forma de la respuesta (sin datos personales), para diagnosticar cambios del portal:
+ * nº de días en lstData, claves del primer punto, formato de hora y validez de los últimos días. */
+function describeMeasureData(data, validA1 = validityByDay(data.mapHourlyPoints)) {
+  const days = (data.lstData ?? []).filter((d) => Array.isArray(d) && d.length);
+  const first = days[0]?.[0] ?? {};
+  const validA2 = validityByDay(data.mapHourlyPointsA2);
+  return {
+    lstDataDays: days.length,
+    pointKeys: Object.keys(first).sort(),
+    hourSample: first.hour ?? null,
+    mapHourlyPointsDays: validA1.size,
+    mapKeySample: Object.keys(data.mapHourlyPoints ?? {})[0] ?? null,
+    hasResponseJson: typeof data.response === "string",
+    lastDays: days.slice(-3).map((d) => {
+      const date = toDmy(d[0].date);
+      return {
+        date,
+        points: d.length,
+        a1: validA1.get(date) ?? null,
+        a2: validA2.get(date) ?? null,
+        sumValueDouble: Math.round(d.reduce((s, p) => s + (num(p.valueDouble, p.valueStr, p.value) ?? 0), 0) * 1000) / 1000,
+        sumA2: Math.round(d.reduce((s, p) => s + (num(p.a2Double, p.a2Str, p.a2Value) ?? 0), 0) * 1000) / 1000,
+      };
+    }),
+    minDate: data.minDate ?? null,
+    maxDate: data.maxDate ?? null,
   };
 }
 
 // Ruta de medidas que respondió la última vez ("v3" = la que usa hoy la SPA; "legacy" = WP_Measure_CTRL).
-const measureRouteState = { lastRoute: null, lastFallbackReason: null };
+const measureRouteState = { lastRoute: null, lastFallbackReason: null, lastShape: null };
 
 /** Ejecuta la variante v3 y, solo si e-distribución la rechaza (acceso a la clase o error de la
  * acción), la antigua WP_Measure_CTRL. Errores de sesión/red se propagan sin probar la otra. */

@@ -59,6 +59,9 @@ async function step(label, fn) {
       lastDayTotals: days[days.length - 1] ?? null,
       totalImportedKwh: r.totalImportedKwh,
       totalExportedKwh: r.totalExportedKwh,
+      partialDays: r.partialDays,
+      // forma de la respuesta: días en lstData, claves, y para los últimos días horas válidas (a1/a2) y suma de las horas
+      shape: measureRouteState.lastShape,
     };
   };
   await step("curva por defecto (getInfo)", async () => summarize(await getDefaultConsumption(state, sp.contId)));
