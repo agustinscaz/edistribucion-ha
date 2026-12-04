@@ -6,16 +6,28 @@ const UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Geck
 // clase renombrada). Se comprueba ANTES que la de sesión: el texto puede contener "/login" etc.
 const APEX_ACCESS_RE = /No tiene acceso a la clase de Apex|do(es)? not have access to (the )?Apex class|INSUFFICIENT_ACCESS.*Apex/i;
 
+// Este add-on NUNCA interroga el contador (hubo baneos de cuentas por ello en otros proyectos).
+const FORBIDDEN_RE = /contador|reconectar|[_/$]ICP|ICP[_/]/i;
+
 // Señales de sesión caducada/inválida en las respuestas de Aura/Salesforce.
 const SESSION_INVALID_RE = /invalidSession|clientOutOfSync|INVALID_SESSION_ID|session (has )?expired|sesi[oó]n (ha )?caducad|not logged in|\/login/i;
+
+/** Mensaje completo de error de una acción Aura (todas las entradas de `error[]`), para el log. */
+function actionErrorMessage(action, fallback) {
+  const msgs = (action?.error ?? []).map((e) => e?.message ?? e?.event?.attributes?.values?.message ?? JSON.stringify(e)).filter(Boolean);
+  return msgs.length ? msgs.join(" | ") : String(fallback ?? "").slice(0, 600);
+}
+
+let requestCounter = 0;
 
 /**
  * Construye y ejecuta manualmente una acción Apex vía el endpoint Aura, reusando el `aura.token` +
  * cookies capturados en un login previo (ver playwrightLogin.js) — sin navegador. Si la sesión ya
  * no es válida (token/sid caducados), lanza AuthError para que quien llame decida hacer un login
- * fresco y reintentar.
+ * fresco y reintentar. Nunca se usa para acciones que interroguen el contador (ver FORBIDDEN_RE).
  */
 async function callAuraAction(session, { descriptor, callingDescriptor, params, pageURI, extra = {} }) {
+  if (FORBIDDEN_RE.test(descriptor)) throw new Error(`Acción no permitida en este add-on: ${descriptor}`);
   // `extra`: claves propias de la acción (p. ej. longRunning, que la SPA pone en los métodos Apex de tipo continuation).
   const message = {
     actions: [{ id: "1;a", descriptor, callingDescriptor, params, ...extra }],
@@ -28,12 +40,13 @@ async function callAuraAction(session, { descriptor, callingDescriptor, params, 
     "aura.token": session.auraToken,
   });
 
-  const res = await fetch(`${session.baseUrl}/areaprivada/s/sfsites/aura?r=1&${apexClass ? `other.${apexClass}.${apexMethod}=1` : "apex.action=1"}`, {
+  requestCounter = (requestCounter % 1000) + 1;
+  const res = await fetch(`${session.baseUrl}/areaprivada/s/sfsites/aura?r=${requestCounter}&${apexClass ? `other.${apexClass}.${apexMethod}=1` : "apex.action=1"}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
       Accept: "*/*",
-      "User-Agent": UA,
+      "User-Agent": session.userAgent || UA,
       Origin: session.baseUrl,
       Referer: `${session.baseUrl}${pageURI}`,
       Cookie: session.cookieHeader,
@@ -43,7 +56,7 @@ async function callAuraAction(session, { descriptor, callingDescriptor, params, 
 
   if (res.status === 401 || res.status === 403) throw new AuthError(`HTTP ${res.status} al llamar a ${descriptor}`);
   if (!res.ok) throw new UpstreamError(`HTTP ${res.status} al llamar a ${descriptor}`);
-  const text = await res.text();
+  const text = (await res.text()).replace(/^\s*while\(1\);/, "");
   let json;
   try {
     json = JSON.parse(text);
@@ -52,16 +65,16 @@ async function callAuraAction(session, { descriptor, callingDescriptor, params, 
     // "*/" de Aura con un evento de sesión inválida.
     throw new AuthError(`Respuesta no-JSON de ${descriptor} (sesión probablemente caducada)`);
   }
-  if (APEX_ACCESS_RE.test(text.slice(0, 2000)) && !json.actions?.[0]?.returnValue) {
-    throw new ApexAccessError(`Acceso denegado a ${descriptor}: ${text.slice(0, 300)}`, descriptor);
+  const action = json.actions?.[0];
+  if (APEX_ACCESS_RE.test(text.slice(0, 4000)) && !action?.returnValue) {
+    throw new ApexAccessError(`Acceso denegado a ${descriptor}: ${actionErrorMessage(action, text)}`, descriptor);
   }
   if (json.exceptionEvent || SESSION_INVALID_RE.test(JSON.stringify(json.event ?? ""))) {
     throw new AuthError(`Aura devolvió un evento de sesión en ${descriptor}: ${JSON.stringify(json.event ?? json).slice(0, 300)}`);
   }
-  const action = json.actions?.[0];
   if (!action) throw new AuthError(`Respuesta sin acciones de ${descriptor}: ${text.slice(0, 300)}`);
   if (action.state !== "SUCCESS") {
-    const detail = JSON.stringify(action?.error ?? json).slice(0, 400);
+    const detail = actionErrorMessage(action, JSON.stringify(json));
     if (APEX_ACCESS_RE.test(detail)) throw new ApexAccessError(`Acceso denegado a ${descriptor}: ${detail}`, descriptor);
     if (SESSION_INVALID_RE.test(detail)) throw new AuthError(`Acción ${descriptor} falló por sesión: ${detail}`);
     throw new ActionError(`Acción ${descriptor} falló: ${detail}`);
@@ -97,15 +110,34 @@ function parseHourlyResponse(data) {
   return out;
 }
 
+/** Ruta v3 (WP_Measure_v3_CTRL): las horas aún sin dato válido vienen con valid:false (y 0 / "E")
+ * en `mapHourlyPoints`/`mapHourlyPointsA2` {"dd-MM-yyyy": [{hour, valid, ...}]}. Devuelve el Set de
+ * claves "dd/MM/yyyy HH" a descartar (no se inventan ceros para horas que aún no han llegado). */
+function invalidHourKeys(data) {
+  const out = new Set();
+  for (const map of [data.mapHourlyPoints, data.mapHourlyPointsA2]) {
+    if (!map || typeof map !== "object") continue;
+    for (const [day, points] of Object.entries(map)) {
+      const date = String(day).replace(/-/g, "/");
+      for (const pt of Array.isArray(points) ? points : []) {
+        if (pt?.valid === false) out.add(`${date} ${String(pt.hour).trim().slice(0, 2)}`);
+      }
+    }
+  }
+  return out;
+}
+
 function normalizeConsumption(data) {
   const hourlyByDate = {};
   const dailyTotalsMap = new Map();
   const resp = parseHourlyResponse(data);
+  const invalid = invalidHourKeys(data);
   let params = {};
   try { params = typeof data.mapParamsWS === "string" ? JSON.parse(data.mapParamsWS) : (data.mapParamsWS ?? {}); } catch {}
   for (const day of data.lstData ?? []) {
     for (const p of day) {
       const date = p.date;
+      if (p.valid === false || invalid.has(`${date} ${String(p.hour).trim().slice(0, 2)}`)) continue; // hora aún sin dato válido
       let imported = p.valueDouble ?? null; // ruta antigua (WP_Measure_v3_CTRL)
       let exported = p.a2Double ?? null;
       let real = p.real;
@@ -125,39 +157,95 @@ function normalizeConsumption(data) {
     }
   }
   const round = (n) => Math.round(n * 1000) / 1000;
+  const totalFromPortal = Number(String(data.totalValue).replace(",", "."));
   return {
     cups: data.cupsName,
     startDate: data.mapParamsWS_v2?.startDate ?? params.startDate,
     endDate: data.mapParamsWS_v2?.endDate ?? params.endDate,
-    totalImportedKwh: Number(String(data.totalValue).replace(",", ".")),
+    totalImportedKwh: Number.isFinite(totalFromPortal)
+      ? totalFromPortal
+      : round([...dailyTotalsMap.values()].reduce((s, d) => s + d.importedKwh, 0)),
     totalExportedKwh: round([...dailyTotalsMap.values()].reduce((s, d) => s + d.exportedKwh, 0)),
     dailyTotals: [...dailyTotalsMap.entries()].map(([date, d]) => ({ date, importedKwh: round(d.importedKwh), exportedKwh: round(d.exportedKwh) })),
     hourlyByDate,
   };
 }
 
-async function getDefaultConsumption(session, contId) {
-  const rv = await callAuraAction(session, {
-    descriptor: "apex://WP_Measure_CTRL/ACTION$getInfo",
-    callingDescriptor: "markup://c:WP_Measure_Detail",
-    params: { contId },
-    extra: { longRunning: true },
-    pageURI: `/areaprivada/s/wp-measure-detail?aId=${contId}&vis=${session.visId}`,
-  });
-  return normalizeConsumption(rv.data);
+// Ruta de medidas que respondió la última vez ("v3" = la que usa hoy la SPA; "legacy" = WP_Measure_CTRL).
+const measureRouteState = { lastRoute: null, lastFallbackReason: null };
+
+/** Ejecuta la variante v3 y, solo si e-distribución la rechaza (acceso a la clase o error de la
+ * acción), la antigua WP_Measure_CTRL. Errores de sesión/red se propagan sin probar la otra. */
+async function withMeasureFallback(v3Call, legacyCall) {
+  try {
+    const out = await v3Call();
+    measureRouteState.lastRoute = "v3";
+    return out;
+  } catch (e) {
+    if (!(e instanceof ActionError)) throw e; // ApexAccessError extiende ActionError
+    measureRouteState.lastFallbackReason = String(e.message).slice(0, 300);
+    const out = await legacyCall();
+    measureRouteState.lastRoute = "legacy";
+    return out;
+  }
 }
 
-/** rangeType: "1"=día, "2"=semana, "3"=mes. referenceDate: "YYYY-MM-DD" (por defecto, hoy). */
+/** Contratos con curva (lista de la página de medidas v4). Devuelve `data.lstCups` tal cual. */
+async function getMeasureContracts(session) {
+  const rv = await callAuraAction(session, {
+    descriptor: "apex://WP_Measure_v3_CTRL/ACTION$getListCups",
+    callingDescriptor: "markup://c:WP_Measure_List_v4",
+    params: { sIdentificador: session.visId },
+    pageURI: "/areaprivada/s/wp-measure-detail-v4",
+  });
+  return rv?.data?.lstCups ?? [];
+}
+
+async function getDefaultConsumption(session, contId) {
+  const rv = await withMeasureFallback(
+    () =>
+      callAuraAction(session, {
+        descriptor: "apex://WP_Measure_v3_CTRL/ACTION$getInfo",
+        callingDescriptor: "markup://c:WP_Measure_Detail_v4",
+        // authPetId: tipo Id en Apex; "" lo rechaza ("valor no válido para el parámetro"), así que no se manda.
+        params: { contId, visId: session.visId },
+        pageURI: `/areaprivada/s/wp-measure-detail-v4?aId=${contId}&vis=${session.visId}`,
+      }),
+    () =>
+      callAuraAction(session, {
+        descriptor: "apex://WP_Measure_CTRL/ACTION$getInfo",
+        callingDescriptor: "markup://c:WP_Measure_Detail",
+        params: { contId },
+        extra: { longRunning: true },
+        pageURI: `/areaprivada/s/wp-measure-detail?aId=${contId}&vis=${session.visId}`,
+      })
+  );
+  return normalizeConsumption(rv?.data ?? rv ?? {});
+}
+
+/** rangeType: "1"=día, "2"=semana, "3"=mes. referenceDate: "YYYY-MM-DD" (fecha FINAL del rango; por defecto, hoy). */
 async function getConsumptionByRange(session, contId, rangeType, referenceDate) {
   const startDate = referenceDate ?? new Date().toISOString().slice(0, 10);
-  const rv = await callAuraAction(session, {
-    descriptor: "apex://WP_Measure_CTRL/ACTION$getChartPointsByRange",
-    callingDescriptor: "markup://c:WP_Measure_Detail_Filter_By_Dates",
-    params: { contId, type: String(rangeType), startDate },
-    extra: { version: null, longRunning: true },
-    pageURI: `/areaprivada/s/wp-measure-detail?aId=${contId}&vis=${session.visId}`,
-  });
-  return normalizeConsumption(rv.data);
+  const rv = await withMeasureFallback(
+    () =>
+      callAuraAction(session, {
+        descriptor: "apex://WP_Measure_v3_CTRL/ACTION$getChartPointsByRange",
+        callingDescriptor: "markup://c:WP_Measure_Detail_Filter_By_Dates_v3",
+        // authPeticionCxAgregadorId: tipo Id, se omite (igual que authPetId en getInfo).
+        params: { contId, type: String(rangeType), startDate },
+        extra: { version: null },
+        pageURI: `/areaprivada/s/wp-measure-detail-v4?aId=${contId}&vis=${session.visId}`,
+      }),
+    () =>
+      callAuraAction(session, {
+        descriptor: "apex://WP_Measure_CTRL/ACTION$getChartPointsByRange",
+        callingDescriptor: "markup://c:WP_Measure_Detail_Filter_By_Dates",
+        params: { contId, type: String(rangeType), startDate },
+        extra: { version: null, longRunning: true },
+        pageURI: `/areaprivada/s/wp-measure-detail?aId=${contId}&vis=${session.visId}`,
+      })
+  );
+  return normalizeConsumption(rv?.data ?? rv ?? {});
 }
 
 async function getMaxPowerDemand(session, cupsId) {
@@ -216,4 +304,4 @@ async function getContractedPower(session, contId) {
   };
 }
 
-module.exports = { AuthError, ActionError, ApexAccessError, UpstreamError, getDefaultConsumption, getConsumptionByRange, getMaxPowerDemand, getContractedPower };
+module.exports = { AuthError, ActionError, ApexAccessError, UpstreamError, measureRouteState, getMeasureContracts, normalizeConsumption, getDefaultConsumption, getConsumptionByRange, getMaxPowerDemand, getContractedPower };

@@ -17,12 +17,14 @@ const AMBIGUOUS_RELOGIN_MIN_INTERVAL_MS = 30 * 60_000;
 // inactividad entre sondeos. 0 = desactivado.
 const KEEPALIVE_CHECK_MS = 60_000;
 
-// Backoff cuando e-distribución niega el acceso a una clase Apex (ApexAccessError): sin login, sin
-// Chromium. Pausa el keepalive 15 min, luego 30, 60... hasta 6 h; las peticiones reales de HA no se
-// bloquean (son un POST HTTP barato y así se recupera el servicio en cuanto vuelva a funcionar).
-// "No tiene acceso a la clase de Apex" es también lo que contesta Salesforce cuando la sesión ha caído a
-// usuario invitado: se prueba UN login fresco, como mucho uno por este intervalo.
-const APEX_RELOGIN_MIN_INTERVAL_MS = 60 * 60_000;
+// Acceso a Apex denegado (ApexAccessError). "No tiene acceso a la clase de Apex" es también lo que
+// contesta Salesforce cuando la sesión ha caído a usuario invitado, así que se prueba UN login fresco
+// (como mucho uno cada APEX_RELOGIN_MIN_INTERVAL_MS); si después sigue denegado, ese tipo de dato
+// (clave: tipo de dato + contrato, p. ej. consumption:<contId>) queda en PAUSA LARGA: durante APEX_PAUSE_MS se
+// responde el mismo error al instante, SIN llamar a e-distribución (1.1.7: antes cada sondeo de HA
+// seguía golpeando el portal y cada hora se relanzaba Chromium). La pausa se ve en /status y en el 422.
+const APEX_RELOGIN_MIN_INTERVAL_MS = 6 * 60 * 60_000;
+const APEX_PAUSE_MS = 6 * 60 * 60_000;
 // Un login normal tarda ~15 s. Sin tope, uno colgado deja _loginPromise pendiente para siempre y
 // bloquea todas las peticiones (el watchdog mata Chromium a los 3 min, pero no resuelve la promesa).
 const LOGIN_TIMEOUT_MS = 150_000;
@@ -35,8 +37,11 @@ function withTimeout(promise, ms) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-const APEX_BACKOFF_MIN_MS = 15 * 60_000;
-const APEX_BACKOFF_MAX_MS = 6 * 60 * 60_000;
+
+/** Abrevia identificadores para el log: "…" + 4 últimos caracteres. */
+function tail4(v) {
+  return v ? `…${String(v).slice(-4)}` : "—";
+}
 
 /**
  * Gestiona UNA sesión (una cuenta e-distribución, la configurada en las opciones del add-on).
@@ -67,7 +72,7 @@ class EdistribucionSession {
     this.keepaliveMs = Math.max(0, Number(keepaliveMinutes) || 0) * 60_000;
     this.keepaliveCount = 0;
     this.lastKeepaliveError = null;
-    this.apexDenied = new Map(); // descriptor -> { until, failures, since, message }
+    this.apexDenied = new Map(); // clave (tipo de dato) -> { until, failures, since, descriptor, message }
     this._lastPersistedJson = this.state ? JSON.stringify({ ...this.state, dni: this.dni }) : null;
   }
 
@@ -110,6 +115,12 @@ class EdistribucionSession {
           this.lastLoginReason = reason;
           this.lastLoginError = null;
           this.lastSuccessAt = null;
+          const d = captured.diag ?? {};
+          console.log(
+            `Login OK: Chromium ${d.chromium ?? "?"}, visId ${tail4(captured.visId)}, contrato activo ${tail4(d.activeContId)}, ` +
+              `${d.contracts ?? "?"} contratos (${d.contractsSource ?? "?"}), contexto Aura de ${d.contextSource ?? "?"}` +
+              (d.v3Error ? `, lista v3 falló: ${d.v3Error}` : "")
+          );
           return this.state;
         })
         .catch((err) => {
@@ -137,31 +148,50 @@ class EdistribucionSession {
     return loginAge < RECENT_SUCCESS_MS || sinceSuccess < RECENT_SUCCESS_MS;
   }
 
-  _noteApexDenied(e) {
-    const prev = this.apexDenied.get(e.descriptor);
+  _noteApexDenied(key, e) {
+    const prev = this.apexDenied.get(key);
     const failures = (prev?.failures ?? 0) + 1;
-    const delay = Math.min(APEX_BACKOFF_MAX_MS, APEX_BACKOFF_MIN_MS * 2 ** (failures - 1));
-    this.apexDenied.set(e.descriptor, { until: Date.now() + delay, failures, since: prev?.since ?? new Date(), message: e.message.slice(0, 200) });
-    console.warn(`Acceso a Apex denegado (${e.descriptor}), intento ${failures}; keepalive en pausa ${Math.round(delay / 60_000)} min; las peticiones de HA siguen intentándolo (HTTP barato). ${e.message.slice(0, 200)}`);
+    const until = Date.now() + APEX_PAUSE_MS;
+    this.apexDenied.set(key, { until, failures, since: prev?.since ?? new Date(), descriptor: e.descriptor, message: e.message });
+    console.warn(`Acceso a Apex denegado (${key}: ${e.descriptor}), fallo ${failures}; pausa hasta ${new Date(until).toISOString()} sin llamar al portal. ${e.message}`);
   }
 
-  /** Durante el backoff se responde el mismo error sin llamar a e-distribución. */
-  _apexBackoffError(descriptor) {
-    const d = this.apexDenied.get(descriptor);
-    if (!d || Date.now() >= d.until) return null;
-    return new ApexAccessError(`${d.message} (en backoff hasta ${new Date(d.until).toISOString()})`, descriptor);
+  /** Durante la pausa se responde el mismo error sin llamar a e-distribución. */
+  _apexBackoffError(key) {
+    const d = this.apexDenied.get(key);
+    if (!d) return null;
+    if (Date.now() >= d.until) return null;
+    const err = new ApexAccessError(`${d.message} (en pausa hasta ${new Date(d.until).toISOString()})`, d.descriptor);
+    err.retryAfter = new Date(d.until).toISOString();
+    return err;
   }
 
-  /** Ejecuta `fn(state)`; si falla por sesión caducada, hace un login fresco y reintenta UNA vez. */
-  async withSession(fn) {
+  /** Estado de las pausas por acceso denegado (para /status y el panel). */
+  apexStatus() {
+    return [...this.apexDenied].map(([key, d]) => ({
+      key,
+      descriptor: d.descriptor,
+      failures: d.failures,
+      since: d.since,
+      pausedUntil: new Date(d.until).toISOString(),
+      active: Date.now() < d.until,
+      message: d.message.slice(0, 500),
+    }));
+  }
+
+  /** Ejecuta `fn(state)`; si falla por sesión caducada, hace un login fresco y reintenta UNA vez.
+   * `key` agrupa las pausas por acceso Apex denegado (un tipo de dato denegado no frena a los demás). */
+  async withSession(fn, key = "general") {
+    const paused = this._apexBackoffError(key);
+    if (paused) throw paused;
     const state = await this.ensureLoggedIn();
     try {
       const result = await fn(state);
       if (state === this.state) this.lastSuccessAt = new Date();
-      this.apexDenied.clear();
+      this.apexDenied.delete(key);
       return result;
     } catch (e) {
-      if (e instanceof ApexAccessError) return this._retryAfterApexDenied(fn, state, e);
+      if (e instanceof ApexAccessError) return this._retryAfterApexDenied(fn, state, e, key);
       let reason;
       if (e instanceof AuthError) {
         reason = `sesión caducada: ${e.message.slice(0, 160)}`;
@@ -181,14 +211,15 @@ class EdistribucionSession {
     }
   }
 
-  /** Acceso a Apex denegado: puede ser una sesión degradada a invitado. Un login fresco y un reintento
-   * (limitado en frecuencia); si sigue denegado, es de verdad un problema de permisos: backoff. */
-  async _retryAfterApexDenied(fn, staleState, error) {
+  /** Acceso a Apex denegado: puede ser una sesión degradada a invitado. UN login fresco y un
+   * reintento (como mucho uno cada APEX_RELOGIN_MIN_INTERVAL_MS); si sigue denegado, o si ya se
+   * relogueó hace poco por esto, pausa larga de ese tipo de dato (sin reintentos en cadena). */
+  async _retryAfterApexDenied(fn, staleState, error, key) {
     const alreadyRenewing = this._loginPromise || (this.state && this.state !== staleState);
     if (!alreadyRenewing) {
       if (Date.now() - this.lastApexReloginAt < APEX_RELOGIN_MIN_INTERVAL_MS) {
-        this._noteApexDenied(error);
-        throw error;
+        this._noteApexDenied(key, error);
+        throw this._apexBackoffError(key) ?? error;
       }
       this.lastApexReloginAt = Date.now();
     }
@@ -196,10 +227,13 @@ class EdistribucionSession {
     try {
       const result = await fn(fresh);
       if (fresh === this.state) this.lastSuccessAt = new Date();
-      this.apexDenied.clear();
+      this.apexDenied.delete(key);
       return result;
     } catch (e) {
-      if (e instanceof ApexAccessError) this._noteApexDenied(e);
+      if (e instanceof ApexAccessError) {
+        this._noteApexDenied(key, e);
+        throw this._apexBackoffError(key) ?? e;
+      }
       throw e;
     }
   }
@@ -230,7 +264,7 @@ class EdistribucionSession {
   /** Potencia contratada real (punta/valle, kW) + metadatos del contrato, sacados directamente de
    * la distribuidora — no hace falta que el usuario los teclee. */
   async getContractedPower(contId) {
-    return this.withSession((state) => fetchContractedPower(state, contId));
+    return this.withSession((state) => fetchContractedPower(state, contId), `contracted-power:${contId}`);
   }
 
   /** Llamada HTTP ligera para que la sesión no caduque por inactividad. Nunca abre el navegador:
@@ -242,7 +276,7 @@ class EdistribucionSession {
     const sp = (this.state.supplyPoints ?? []).find((s) => s.active) ?? this.state.supplyPoints?.[0];
     if (!sp) return;
     const state = this.state;
-    if (this._apexBackoffError("apex://WP_ContractATRDetail_CTRL/ACTION$getATRDetail")) return;
+    if (this._apexBackoffError(`contracted-power:${sp.contId}`)) return;
     try {
       await fetchContractedPower(state, sp.contId);
       if (state === this.state) this.lastSuccessAt = new Date();
@@ -251,7 +285,7 @@ class EdistribucionSession {
     } catch (e) {
       this.lastKeepaliveError = e.message;
       if (e instanceof ApexAccessError) {
-        this._noteApexDenied(e); // sesión válida (el portal contestó): ni se invalida ni se reloguea
+        this._noteApexDenied(`contracted-power:${sp.contId}`, e); // sesión válida (el portal contestó): ni se invalida ni se reloguea
       } else if (e instanceof AuthError) {
         console.warn(`Keepalive: la sesión ya no es válida (${e.message.slice(0, 160)}); se relogueará en la próxima petición.`);
         if (state === this.state) this.state = null;

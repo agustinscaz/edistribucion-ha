@@ -1,0 +1,11 @@
+# Changelog
+
+## 1.1.7
+
+- Login: navegador y contexto nuevos y vacíos en cada login; `aura.token`/`aura.context` del POST de `getLoginInfo` (sin interceptar por CDP); las llamadas HTTP llevan el User-Agent del Chromium real.
+- Contratos desde `WP_Measure_v3_CTRL.getListCups` (activo = `Status__c` "3" o sin fecha de fin); la página de certificados queda como respaldo para cupsId/dirección.
+- Consumo con `WP_Measure_v3_CTRL` (`getInfo` ← `c:WP_Measure_Detail_v4`, `getChartPointsByRange` ← `c:WP_Measure_Detail_Filter_By_Dates_v3`, página `/s/wp-measure-detail-v4`), sin `authPetId`; si e-distribución la rechaza, se usa `WP_Measure_CTRL`. Se descartan las horas con `valid:false`.
+- Acceso Apex denegado: como mucho un relogin cada 6 h y, si sigue, pausa de 6 h por tipo de dato y contrato sin llamar al portal. Nuevo `/status` (JSON) y `retry_after` en el 422.
+- Log de diagnóstico tras el login (versión de Chromium, ids abreviados, origen del contexto y de los contratos) y mensaje completo de la clase en los errores.
+- Nunca se llama a acciones de contador/ICP/reconexión (bloqueado en `callAuraAction`).
+- `tools/check-login.js`: prueba la lógica real fuera de HA sin imprimir secretos.

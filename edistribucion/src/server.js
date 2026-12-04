@@ -2,7 +2,7 @@ const fs = require("fs");
 const express = require("express");
 const { Bonjour } = require("bonjour-service");
 const { EdistribucionSession } = require("./session");
-const { getDefaultConsumption, getConsumptionByRange, getMaxPowerDemand } = require("./dataApi");
+const { getDefaultConsumption, getConsumptionByRange, getMaxPowerDemand, measureRouteState } = require("./dataApi");
 const { startChromiumWatchdog, getWatchdogStats } = require("./chromiumWatchdog");
 const { ActionError, ApexAccessError, InvalidCredentialsError, PasswordChangeRequiredError } = require("./errors");
 
@@ -49,7 +49,7 @@ function respondError(res, e) {
     return res.status(401).json({ error: e.message, code: "password_change_required" });
   }
   if (e instanceof ApexAccessError) {
-    return res.status(422).json({ error: e.message, code: "apex_access_denied", descriptor: e.descriptor });
+    return res.status(422).json({ error: e.message, code: "apex_access_denied", descriptor: e.descriptor, retry_after: e.retryAfter ?? null });
   }
   if (e instanceof ActionError) {
     // La acción de e-distribución respondió con error (p.ej. sin datos para esa fecha): 4xx para
@@ -60,6 +60,24 @@ function respondError(res, e) {
 }
 
 app.get("/health", (req, res) => res.json({ ok: true }));
+
+/** Estado en JSON, sin datos sensibles: pausas por acceso Apex denegado (con su hora de fin) y la
+ * ruta de medidas en uso — para que la integración o un humano sepan que no tiene sentido insistir. */
+app.get("/status", (req, res) => {
+  const s = session;
+  res.json({
+    loggedIn: !!s.state,
+    loginCount: s.loginCount,
+    lastLoginAt: s.lastLoginAt,
+    lastSuccessAt: s.lastSuccessAt,
+    lastLoginError: s.lastLoginError?.message ?? null,
+    apexPaused: s.apexStatus().filter((p) => p.active),
+    apexHistory: s.apexStatus(),
+    measureRoute: measureRouteState.lastRoute,
+    measureFallbackReason: measureRouteState.lastFallbackReason,
+    loginDiag: s.state?.diag ? { ...s.state.diag, activeContId: s.state.diag.activeContId ? `…${String(s.state.diag.activeContId).slice(-4)}` : null } : null,
+  });
+});
 
 app.get("/info", async (req, res) => {
   try {
@@ -87,7 +105,8 @@ app.get("/consumption/:contId", async (req, res) => {
   }
   try {
     const result = await session.withSession((state) =>
-      range ? getConsumptionByRange(state, contId, String(range), date) : getDefaultConsumption(state, contId)
+      range ? getConsumptionByRange(state, contId, String(range), date) : getDefaultConsumption(state, contId),
+      `consumption:${contId}`
     );
     res.json(result);
   } catch (e) {
@@ -98,7 +117,7 @@ app.get("/consumption/:contId", async (req, res) => {
 app.get("/max-power-demand/:cupsId", async (req, res) => {
   const { cupsId } = req.params;
   try {
-    const result = await session.withSession((state) => getMaxPowerDemand(state, cupsId));
+    const result = await session.withSession((state) => getMaxPowerDemand(state, cupsId), `max-power:${cupsId}`);
     res.json(result);
   } catch (e) {
     respondError(res, e);
@@ -173,12 +192,14 @@ app.get("/", (req, res) => {
     s.lastLoginError ? (credError ? "⚠️ Credenciales incorrectas — revisa dni/password en la configuración del add-on" : escapeHtml(s.lastLoginError.message)) : "—"
   }</td></tr>
 <tr><td>Acceso Apex denegado por e-distribución</td><td class="${s.apexDenied.size ? "bad" : ""}">${
-    s.apexDenied.size ? [...s.apexDenied].map(([d, v]) => `${escapeHtml(d)} (${v.failures} fallos desde ${fmt(v.since)})`).join("<br>") : "—"
+    s.apexDenied.size ? s.apexStatus().map((v) => `${escapeHtml(v.key)}: ${escapeHtml(v.descriptor ?? "")} (${v.failures} fallos desde ${fmt(v.since)}${v.active ? `, en pausa hasta ${fmt(v.pausedUntil)}` : ""})`).join("<br>") : "—"
   }</td></tr>
+<tr><td>Ruta de medidas en uso</td><td>${escapeHtml(measureRouteState.lastRoute ?? "—")}</td></tr>
+<tr><td>Chromium del último login</td><td>${escapeHtml(s.state?.diag?.chromium ?? "—")}</td></tr>
 <tr><td>Procesos Chromium huérfanos eliminados</td><td>${watchdog.totalKilled}</td></tr>
 <tr><td>Última revisión del watchdog</td><td>${fmt(watchdog.lastCheckAt)}</td></tr>
 </table>
-<p style="margin-top:1.5rem;color:#789;font-size:.85rem">Endpoints JSON: <code>/health</code> <code>/info</code> <code>/supply-points</code> <code>/consumption/:contId</code> <code>/max-power-demand/:cupsId</code> <code>/contracted-power/:contId</code> <code>POST /relogin</code></p>
+<p style="margin-top:1.5rem;color:#789;font-size:.85rem">Endpoints JSON: <code>/health</code> <code>/status</code> <code>/info</code> <code>/supply-points</code> <code>/consumption/:contId</code> <code>/max-power-demand/:cupsId</code> <code>/contracted-power/:contId</code> <code>POST /relogin</code></p>
 </body></html>`);
 });
 
