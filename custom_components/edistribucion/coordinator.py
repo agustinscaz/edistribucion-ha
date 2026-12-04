@@ -58,6 +58,15 @@ def _latest_daily_values(consumption: dict | None) -> dict[str, float] | None:
     return {"imported": latest.get("importedKwh") or 0.0, "exported": latest.get("exportedKwh") or 0.0}
 
 
+def supply_point_tracked(cont_id: str, sp: dict, supply_point_options: dict[str, dict]) -> bool:
+    """¿Se sigue este contrato? Si ya tiene opciones, manda su `track` (por defecto True, como
+    siempre). Si es NUEVO (sin opciones guardadas), solo se sigue si el add-on lo da por activo:
+    así los contratos históricos (dados de baja) no generan llamadas ni dispositivos."""
+    if cont_id in supply_point_options:
+        return supply_point_options[cont_id].get("track", True) is not False
+    return sp.get("active", True) is not False
+
+
 class EdistribucionCoordinator(DataUpdateCoordinator):
     """Mantiene: lista de suministros (filtrados/con alias según opciones) + consumo (hoy/semana/mes),
     comparativa con el mismo mes del año anterior, y potencia de cada uno."""
@@ -174,7 +183,7 @@ class EdistribucionCoordinator(DataUpdateCoordinator):
             for sp in supply_points:
                 cont_id = sp["contId"]
                 opts = self.supply_point_options.get(cont_id, {})
-                if opts.get("track", True) is False:
+                if not supply_point_tracked(cont_id, sp, self.supply_point_options):
                     continue  # el usuario decidió no seguir este suministro (opciones de la integración)
                 # Se mezclan alias + tarifa/precios/excedentes configurados para ESTE CUPS en el
                 # propio dict del suministro, para que sensor.py los tenga a mano sin plumbing extra.

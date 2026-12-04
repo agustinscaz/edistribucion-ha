@@ -236,7 +236,8 @@ class EdistribucionOptionsFlow(config_entries.OptionsFlow):
         sp = self._supply_points[self._current_index]
         cont_id = sp["contId"]
         cups = sp["cups"]
-        prev = current_supply_opts.get(cont_id, _SUPPLY_POINT_FIELD_DEFAULTS)
+        # Contrato nuevo (sin opciones guardadas): se propone seguirlo solo si está activo.
+        prev = current_supply_opts.get(cont_id) or {**_SUPPLY_POINT_FIELD_DEFAULTS, "track": sp.get("active", True) is not False}
 
         schema = vol.Schema(
             {

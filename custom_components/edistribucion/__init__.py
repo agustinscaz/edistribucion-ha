@@ -243,6 +243,20 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
     await hass.config_entries.async_reload(entry.entry_id)
 
 
+async def async_remove_config_entry_device(hass: HomeAssistant, config_entry: ConfigEntry, device_entry: dr.DeviceEntry) -> bool:
+    """Permite borrar desde HA el dispositivo de un contrato que ya no se sigue (track: false) o que
+    el add-on ya no devuelve. El del contrato activo y seguido, y el del propio add-on, no."""
+    ident = next((i[1] for i in device_entry.identifiers if i[0] == DOMAIN), None)
+    if ident is None:
+        return True  # no es nuestro: nada que proteger
+    if ident == config_entry.entry_id:
+        return False  # dispositivo del add-on (sensores de última/próxima actualización, botones)
+    coordinator: EdistribucionCoordinator | None = hass.data.get(DOMAIN, {}).get(config_entry.entry_id)
+    if coordinator is not None and coordinator.data and ident in coordinator.data:
+        return False  # contrato seguido y con datos: se deja de seguir en las opciones, no se borra aquí
+    return True
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unloaded:
