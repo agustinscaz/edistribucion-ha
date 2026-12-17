@@ -249,11 +249,23 @@
       },
       "year_to_date_cost": {
         "name": "Year-to-date cost"
+      },
+      "last_data_ok": {
+        "name": "Last good data"
+      },
+      "data_failures": {
+        "name": "Consecutive data failures"
+      },
+      "last_data_error": {
+        "name": "Last data error"
       }
     },
     "binary_sensor": {
       "connected": {
         "name": "Connected"
+      },
+      "data_problem": {
+        "name": "Data problem"
       }
     },
     "button": {

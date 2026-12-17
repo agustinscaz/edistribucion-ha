@@ -19,7 +19,7 @@ from .coordinator import RANGE_MONTH, EdistribucionCoordinator
 from .costs import monthly_summary_csv
 from .esios import DEFAULT_PVPC_ZONE, cheapest_window, pvpc_prices_to_csv
 from .migration import async_apply_default_tax_percentages, async_migrate_legacy_options
-from .statistics import async_backfill_cost_statistics, async_backfill_energy_statistics, months_back
+from .statistics import async_backfill_cost_statistics, async_backfill_energy_statistics, merge_month_windows, month_reference_dates, months_back
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -214,12 +214,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             carry_over: dict[str, float] = {}
             for target_coordinator, cont_id, cups, sp in targets:
                 for month_start in months_back(now, meses):
-                    try:
-                        month_data = await target_coordinator.client.async_get_consumption(
-                            cont_id, RANGE_MONTH, month_start.strftime("%Y-%m-%d")
-                        )
-                    except EdistribucionApiError as err:
-                        _LOGGER.debug("Sin consumo de %s para %s: %s", cups, month_start.strftime("%Y-%m"), err)
+                    # `range=3` = los 30 días que TERMINAN en la fecha dada (ver month_reference_dates).
+                    windows: list[dict] = []
+                    for ref in month_reference_dates(month_start, now):
+                        try:
+                            windows.append(await target_coordinator.client.async_get_consumption(cont_id, RANGE_MONTH, ref))
+                        except EdistribucionApiError as err:
+                            _LOGGER.debug("Sin consumo de %s para %s: %s", cups, ref, err)
+                    month_data = merge_month_windows(windows, month_start)
+                    if not month_data:
                         continue
                     await async_backfill_energy_statistics(hass, cups, month_data, carry_over=carry_over)
                     await async_backfill_cost_statistics(hass, cups, sp, month_data, target_coordinator.pvpc_prices, carry_over=carry_over)

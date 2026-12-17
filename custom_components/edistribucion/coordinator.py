@@ -87,6 +87,13 @@ class EdistribucionCoordinator(DataUpdateCoordinator):
         # async_load_pvpc_prices_cache / _async_save_pvpc_prices_cache).
         self._pvpc_store: Store = Store(hass, _PVPC_STORAGE_VERSION, f"{DOMAIN}_pvpc_prices_{entry.entry_id}")
         self.last_success_time: datetime | None = None
+        # Salud de los DATOS (no de la conexión con el add-on): `last_success_time` avanza aunque
+        # e-distribución deniegue todas las lecturas (esos errores solo se registran como aviso),
+        # así que el 13-16 dic-2026 parecía "todo bien" con los sensores `unknown`. Estos tres sirven
+        # para avisar: última lectura de consumo correcta, fallos seguidos y último mensaje de error.
+        self.last_data_ok_time: datetime | None = None
+        self.data_failures = 0
+        self.last_data_error: str | None = None
         self._consecutive_failures = 0
         self._last_backfill_day: str | None = None
         self._last_derived_backfill_day: str | None = None
@@ -180,6 +187,8 @@ class EdistribucionCoordinator(DataUpdateCoordinator):
             await self._async_update_pvpc_prices()
             supply_points = await self.client.async_get_supply_points()
             data: dict[str, dict] = {}
+            data_failed = False
+            data_any_ok = False
             for sp in supply_points:
                 cont_id = sp["contId"]
                 opts = self.supply_point_options.get(cont_id, {})
@@ -253,11 +262,25 @@ class EdistribucionCoordinator(DataUpdateCoordinator):
                 else:
                     bundle["month_last_year"] = month_last_year
 
+                data_errors = [e for e in (consumption, week, month) if isinstance(e, EdistribucionApiError)]
+                if data_errors:
+                    data_failed = True
+                    self.last_data_error = str(data_errors[0])[:250]
+                else:
+                    data_any_ok = True
+
                 self._track_value_freshness(cont_id, bundle)
                 data[cont_id] = bundle
 
             self.last_success_time = dt_util.utcnow()
             self._consecutive_failures = 0
+            if data_failed:
+                self.data_failures += 1
+                _LOGGER.warning("e-distribución: lectura de datos fallida (%s seguidas): %s", self.data_failures, self.last_data_error)
+            elif data_any_ok:
+                self.last_data_ok_time = dt_util.utcnow()
+                self.data_failures = 0
+                self.last_data_error = None
             ir.async_delete_issue(self.hass, DOMAIN, f"{ISSUE_CONNECTION}_{self.entry_id}")
             ir.async_delete_issue(self.hass, DOMAIN, f"{ISSUE_INVALID_CREDENTIALS}_{self.entry_id}")
             ir.async_delete_issue(self.hass, DOMAIN, f"{ISSUE_PASSWORD_CHANGE_REQUIRED}_{self.entry_id}")

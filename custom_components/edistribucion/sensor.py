@@ -216,6 +216,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     entities: list[SensorEntity] = [
         EdistribucionLastUpdateSensor(coordinator, entry.entry_id),
         EdistribucionNextUpdateSensor(coordinator, entry.entry_id),
+        EdistribucionLastDataOkSensor(coordinator, entry.entry_id),
+        EdistribucionDataFailuresSensor(coordinator, entry.entry_id),
+        EdistribucionLastDataErrorSensor(coordinator, entry.entry_id),
     ]
     for cont_id, bundle in coordinator.data.items():
         sp = bundle["supply_point"]
@@ -308,6 +311,77 @@ class EdistribucionLastUpdateSensor(CoordinatorEntity[EdistribucionCoordinator],
     @property
     def native_value(self):
         return self.coordinator.last_success_time
+
+    @property
+    def available(self) -> bool:
+        return True
+
+
+class EdistribucionLastDataOkSensor(CoordinatorEntity[EdistribucionCoordinator], SensorEntity):
+    """Última vez que e-distribución devolvió datos de consumo (no solo que el add-on respondiera)."""
+
+    _attr_has_entity_name = True
+    entity_description = SensorEntityDescription(
+        key="last_data_ok",
+        translation_key="last_data_ok",
+        device_class=SensorDeviceClass.TIMESTAMP,
+    )
+
+    def __init__(self, coordinator: EdistribucionCoordinator, entry_id: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{entry_id}_last_data_ok"
+        self._attr_device_info = hub_device_info(entry_id)
+
+    @property
+    def native_value(self):
+        return self.coordinator.last_data_ok_time
+
+    @property
+    def available(self) -> bool:
+        return True
+
+
+class EdistribucionDataFailuresSensor(CoordinatorEntity[EdistribucionCoordinator], SensorEntity):
+    """Actualizaciones seguidas en las que e-distribución no ha dado datos de consumo."""
+
+    _attr_has_entity_name = True
+    entity_description = SensorEntityDescription(
+        key="data_failures",
+        translation_key="data_failures",
+        state_class=SensorStateClass.MEASUREMENT,
+    )
+
+    def __init__(self, coordinator: EdistribucionCoordinator, entry_id: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{entry_id}_data_failures"
+        self._attr_device_info = hub_device_info(entry_id)
+
+    @property
+    def native_value(self):
+        return self.coordinator.data_failures
+
+    @property
+    def available(self) -> bool:
+        return True
+
+
+class EdistribucionLastDataErrorSensor(CoordinatorEntity[EdistribucionCoordinator], SensorEntity):
+    """Mensaje del último fallo de datos (p. ej. acceso Apex denegado); vacío si todo va bien."""
+
+    _attr_has_entity_name = True
+    entity_description = SensorEntityDescription(
+        key="last_data_error",
+        translation_key="last_data_error",
+    )
+
+    def __init__(self, coordinator: EdistribucionCoordinator, entry_id: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{entry_id}_last_data_error"
+        self._attr_device_info = hub_device_info(entry_id)
+
+    @property
+    def native_value(self):
+        return self.coordinator.last_data_error or "Sin errores"
 
     @property
     def available(self) -> bool:

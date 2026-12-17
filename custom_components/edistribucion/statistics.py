@@ -103,6 +103,46 @@ def months_back(base: datetime, n: int) -> list[datetime]:
     return results
 
 
+def month_reference_dates(month_start: datetime, today: datetime) -> list[str]:
+    """Fechas FINALES de ventana para pedir un mes natural completo al add-on.
+
+    `range=3` devuelve los 30 días que TERMINAN en la fecha pasada (no el mes de esa fecha). Pasar el
+    día 1 (lo que hacía `rellenar_historico` hasta 1.32.x) traía el mes ANTERIOR y dejaba el mes en
+    curso sin rellenar desde el día 2 (hueco del 13 al 16-dic-2026). Se usa el último día del mes (o
+    hoy, si es el mes en curso) y, si la ventana de 30 días no llega al día 1 (meses de 31 días), el
+    propio día 1 como segunda ventana."""
+    first = month_start.replace(day=1)
+    nxt = first.replace(year=first.year + (first.month == 12), month=first.month % 12 + 1)
+    last_day = (nxt - timedelta(days=1)).day
+    ref_day = min(today.day, last_day) if (today.year, today.month) == (first.year, first.month) else last_day
+    refs = [first.replace(day=ref_day).strftime("%Y-%m-%d")]
+    if ref_day > 30:
+        refs.append(first.strftime("%Y-%m-%d"))
+    return refs
+
+
+def merge_month_windows(windows: list[dict], month_start: datetime) -> dict | None:
+    """Une varias ventanas del add-on y se queda SOLO con los días del mes natural pedido, sin
+    solapes (el relleno acumula `sum` en orden y un día repetido se contaría dos veces)."""
+    suffix = f"/{month_start.month:02d}/{month_start.year}"
+    hourly: dict = {}
+    daily: dict = {}
+    for w in windows:
+        for date_str, hours in (w.get("hourlyByDate") or {}).items():
+            if date_str.endswith(suffix):
+                hourly[date_str] = hours
+        for d in w.get("dailyTotals") or []:
+            if str(d.get("date", "")).endswith(suffix):
+                daily[d["date"]] = d
+    if not hourly and not daily:
+        return None
+    key = lambda x: datetime.strptime(x, "%d/%m/%Y")  # noqa: E731
+    return {
+        "hourlyByDate": {k: hourly[k] for k in sorted(hourly, key=key)},
+        "dailyTotals": [daily[k] for k in sorted(daily, key=key)],
+    }
+
+
 def _carry_over_sum(last_saved: tuple[datetime, float] | None, first_point_start: datetime) -> float:
     """Con qué `sum` arrancar el `running_total` de ESTA llamada.
 

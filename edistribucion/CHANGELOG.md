@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.8
+
+- Recuperación automática ante `apex_access_denied` (dic-2026: e-distribución denegó las clases Apex a sesiones válidas durante días y las pausas de 6 h lo alargaban): reintento con login nuevo a los ~30 min, luego 1 h y después cada 2 h (antes 6 h). Si la denegación dura más de 2 h se descarta `/data/session.json` y se hace un login limpio; si dura más de 6 h el proceso termina y el watchdog del Supervisor (`watchdog` en config.yaml) lo relanza en blanco. Todo queda en el log.
+- `/status` expone `last_ok`, `consecutive_failures` y `last_error` (además de `apexPaused`).
+
 ## 1.1.7
 
 - Login: navegador y contexto nuevos y vacíos en cada login; `aura.token`/`aura.context` del POST de `getLoginInfo` (sin interceptar por CDP); las llamadas HTTP llevan el User-Agent del Chromium real.

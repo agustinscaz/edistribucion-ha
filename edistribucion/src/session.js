@@ -23,8 +23,19 @@ const KEEPALIVE_CHECK_MS = 60_000;
 // (clave: tipo de dato + contrato, p. ej. consumption:<contId>) queda en PAUSA LARGA: durante APEX_PAUSE_MS se
 // responde el mismo error al instante, SIN llamar a e-distribución (1.1.7: antes cada sondeo de HA
 // seguía golpeando el portal y cada hora se relanzaba Chromium). La pausa se ve en /status y en el 422.
-const APEX_RELOGIN_MIN_INTERVAL_MS = 6 * 60 * 60_000;
-const APEX_PAUSE_MS = 6 * 60 * 60_000;
+// 1.1.8: recuperación automática. Salesforce llegó a denegar la clase durante días a sesiones
+// válidas (dic-2026) y se curó solo con un login limpio; con pausas de 6 h el add-on tardaba medio
+// día en notarlo. Ahora: reintento a los ~30 min, luego 1 h y después cada 2 h (nunca más de ~2 h
+// sin probar). Si la denegación dura más de APEX_CLEAN_RESET_AFTER_MS se descarta TODO el estado
+// (session.json) y se hace un login limpio; si dura más de APEX_EXIT_AFTER_MS se termina el proceso
+// (el watchdog del Supervisor lo relanza con el estado en blanco).
+const APEX_RELOGIN_MIN_INTERVAL_MS = 25 * 60_000;
+const APEX_PAUSE_STEPS_MS = [30 * 60_000, 60 * 60_000, 120 * 60_000];
+const APEX_CLEAN_RESET_AFTER_MS = 2 * 60 * 60_000;
+const APEX_EXIT_AFTER_MS = 6 * 60 * 60_000;
+function apexPauseMs(failures) {
+  return APEX_PAUSE_STEPS_MS[Math.min(Math.max(failures, 1), APEX_PAUSE_STEPS_MS.length) - 1];
+}
 // Un login normal tarda ~15 s. Sin tope, uno colgado deja _loginPromise pendiente para siempre y
 // bloquea todas las peticiones (el watchdog mata Chromium a los 3 min, pero no resuelve la promesa).
 const LOGIN_TIMEOUT_MS = 150_000;
@@ -72,6 +83,10 @@ class EdistribucionSession {
     this.keepaliveMs = Math.max(0, Number(keepaliveMinutes) || 0) * 60_000;
     this.keepaliveCount = 0;
     this.lastKeepaliveError = null;
+    this.lastOkAt = null; // última llamada de datos correcta (por HTTP o keepalive)
+    this.consecutiveFailures = 0; // llamadas de datos fallidas seguidas desde la última correcta
+    this.lastError = null; // { message, at } del último fallo de datos
+    this.lastCleanResetAt = 0;
     this.apexDenied = new Map(); // clave (tipo de dato) -> { until, failures, since, descriptor, message }
     this._lastPersistedJson = this.state ? JSON.stringify({ ...this.state, dni: this.dni }) : null;
   }
@@ -151,7 +166,7 @@ class EdistribucionSession {
   _noteApexDenied(key, e) {
     const prev = this.apexDenied.get(key);
     const failures = (prev?.failures ?? 0) + 1;
-    const until = Date.now() + APEX_PAUSE_MS;
+    const until = Date.now() + apexPauseMs(failures);
     this.apexDenied.set(key, { until, failures, since: prev?.since ?? new Date(), descriptor: e.descriptor, message: e.message });
     console.warn(`Acceso a Apex denegado (${key}: ${e.descriptor}), fallo ${failures}; pausa hasta ${new Date(until).toISOString()} sin llamar al portal. ${e.message}`);
   }
@@ -181,7 +196,28 @@ class EdistribucionSession {
 
   /** Ejecuta `fn(state)`; si falla por sesión caducada, hace un login fresco y reintenta UNA vez.
    * `key` agrupa las pausas por acceso Apex denegado (un tipo de dato denegado no frena a los demás). */
+  _noteOk() {
+    this.lastOkAt = new Date();
+    this.consecutiveFailures = 0;
+  }
+
+  _noteFailure(e) {
+    this.consecutiveFailures += 1;
+    this.lastError = { message: String(e?.message ?? e).slice(0, 400), at: new Date() };
+  }
+
   async withSession(fn, key = "general") {
+    try {
+      const out = await this._withSession(fn, key);
+      this._noteOk();
+      return out;
+    } catch (e) {
+      this._noteFailure(e);
+      throw e;
+    }
+  }
+
+  async _withSession(fn, key) {
     const paused = this._apexBackoffError(key);
     if (paused) throw paused;
     const state = await this.ensureLoggedIn();
@@ -217,6 +253,7 @@ class EdistribucionSession {
   async _retryAfterApexDenied(fn, staleState, error, key) {
     const alreadyRenewing = this._loginPromise || (this.state && this.state !== staleState);
     if (!alreadyRenewing) {
+      this._maybeCleanReset(key);
       if (Date.now() - this.lastApexReloginAt < APEX_RELOGIN_MIN_INTERVAL_MS) {
         this._noteApexDenied(key, error);
         throw this._apexBackoffError(key) ?? error;
@@ -235,6 +272,29 @@ class EdistribucionSession {
         throw this._apexBackoffError(key) ?? e;
       }
       throw e;
+    }
+  }
+
+  /** Denegación persistente: tras 2 h se descarta la sesión guardada en disco (login limpio) y, tras
+   * 6 h, se termina el proceso para que el Supervisor lo relance con el estado en blanco. */
+  _maybeCleanReset(key) {
+    const d = this.apexDenied.get(key);
+    if (!d?.since) return;
+    const age = Date.now() - new Date(d.since).getTime();
+    if (age >= APEX_EXIT_AFTER_MS && process.env.EDISTRIBUCION_NO_EXIT !== "1") {
+      console.error(`Acceso Apex denegado desde hace ${Math.round(age / 3_600_000)} h (${key}): se termina el proceso para que el Supervisor lo relance limpio.`);
+      setTimeout(() => process.exit(3), 500);
+    }
+    if (age >= APEX_CLEAN_RESET_AFTER_MS && Date.now() - this.lastCleanResetAt >= APEX_CLEAN_RESET_AFTER_MS) {
+      this.lastCleanResetAt = Date.now();
+      this.lastApexReloginAt = 0; // salta el límite de reloguins de esta vez
+      try {
+        fs.unlinkSync(SESSION_FILE);
+      } catch {
+        /* no había sesión guardada */
+      }
+      this._lastPersistedJson = null;
+      console.warn(`Acceso Apex denegado desde hace ${Math.round(age / 60_000)} min (${key}): sesión guardada descartada, login limpio.`);
     }
   }
 
@@ -280,10 +340,12 @@ class EdistribucionSession {
     try {
       await fetchContractedPower(state, sp.contId);
       if (state === this.state) this.lastSuccessAt = new Date();
+      this._noteOk();
       this.keepaliveCount += 1;
       this.lastKeepaliveError = null;
     } catch (e) {
       this.lastKeepaliveError = e.message;
+      this._noteFailure(e);
       if (e instanceof ApexAccessError) {
         this._noteApexDenied(`contracted-power:${sp.contId}`, e); // sesión válida (el portal contestó): ni se invalida ni se reloguea
       } else if (e instanceof AuthError) {
